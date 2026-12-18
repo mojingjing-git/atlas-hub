@@ -9,12 +9,17 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+from atlas_core import tier_store as core_tier_store
 
 from .config import HubConfig, parse_hub_config_text
 from .errors import HubError
 
 GLOBAL_EPOCH_SCOPE = "__global__"
 STATE_SCHEMA_VERSION = 1
+META_TIER_INITIALIZED = "tier_store_initialized"
+META_TIER_SCHEMA_VERSION = "tier_store_schema_version"
 
 
 @dataclass(frozen=True)
@@ -272,3 +277,122 @@ def read_reload_epochs(db_path: Path) -> dict[str, int]:
         raise HubError("STATE_DB_ERROR", f"读取重载纪元失败: {type(exc).__name__}") from exc
     finally:
         conn.close()
+
+
+def is_tier_store_initialized(state_db: Path) -> bool:
+    """检查控制面是否已登记过持久化预算库完成首次初始化（防止丢失后静默重建空库）。"""
+    if not state_db.is_file():
+        return False
+    init_state_db(state_db)
+    conn = _connect(state_db)
+    try:
+        row = conn.execute(
+            "SELECT value FROM hub_state_meta WHERE key = ?",
+            (META_TIER_INITIALIZED,),
+        ).fetchone()
+        return row is not None and str(row[0]) == "1"
+    except sqlite3.Error as exc:
+        raise HubError("STATE_DB_ERROR", f"查询预算库初始化标记失败: {type(exc).__name__}") from exc
+    finally:
+        conn.close()
+
+
+def mark_tier_store_initialized(state_db: Path, *, schema_version: int = core_tier_store.SQLITE_SCHEMA_VERSION) -> None:
+    init_state_db(state_db)
+    conn = _connect(state_db)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "INSERT INTO hub_state_meta(key, value) VALUES (?, '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = '1'",
+                (META_TIER_INITIALIZED,),
+            )
+            conn.execute(
+                "INSERT INTO hub_state_meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (META_TIER_SCHEMA_VERSION, str(int(schema_version))),
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    except sqlite3.Error as exc:
+        raise HubError("STATE_DB_ERROR", f"写入预算库初始化标记失败: {type(exc).__name__}") from exc
+    finally:
+        conn.close()
+
+
+def verify_existing_tier_db(tier_db: Path) -> None:
+    """严格以非创建模式校验已建立的持久化预算库（缺失、零字节、损坏或版本不兼容一律 fail-closed）。"""
+    try:
+        core_tier_store.SQLiteTierStore(
+            tier_db,
+            namespace="__hub_verify__",
+            create_if_missing=False,
+        )
+    except core_tier_store.TierStoreError as exc:
+        raise HubError(
+            exc.error_code,
+            f"持久化预算库校验失败（拒绝自动重建空库）: {exc.error_code}",
+            retryable=exc.retryable,
+        ) from exc
+
+
+def ensure_tier_store_for_apply(
+    state_db: Path,
+    tier_db: Path,
+    *,
+    allow_reinit: bool = False,
+) -> dict[str, Any]:
+    """在本地 apply 时保障持久化预算库：仅首次启用允许初始化；已建立后缺失或损坏一律拒绝隐式重建。"""
+    initialized = is_tier_store_initialized(state_db)
+    prev_approved = load_approved_config(state_db)
+    prev_had_persistent = prev_approved is not None and any(
+        w.enabled and w.tier_store == "persistent"
+        for w in prev_approved.config.worlds.values()
+    )
+
+    if not allow_reinit:
+        if initialized or prev_had_persistent:
+            verify_existing_tier_db(tier_db)
+            if not initialized:
+                mark_tier_store_initialized(state_db)
+            return {"action": "verified"}
+        if tier_db.exists():
+            # 文件已存在但控制面尚未标记：先按非创建模式验证，防止覆盖损坏或零字节历史库
+            verify_existing_tier_db(tier_db)
+            mark_tier_store_initialized(state_db)
+            return {"action": "verified_existing"}
+        try:
+            core_tier_store.init_sqlite_tier_db(tier_db)
+        except core_tier_store.TierStoreError as exc:
+            raise HubError(
+                exc.error_code,
+                f"初始化持久化预算库失败: {exc.error_code}",
+                retryable=exc.retryable,
+            ) from exc
+        mark_tier_store_initialized(state_db)
+        return {"action": "initialized"}
+
+    # 显式管理员修复/重建路径（allow_reinit=True）：若损坏或零字节则移除损坏文件后重新初始化
+    if tier_db.exists():
+        try:
+            verify_existing_tier_db(tier_db)
+            mark_tier_store_initialized(state_db)
+            return {"action": "healthy_no_change"}
+        except HubError:
+            for p in (tier_db, Path(f"{tier_db}-wal"), Path(f"{tier_db}-shm")):
+                if p.exists():
+                    p.unlink()
+    try:
+        core_tier_store.init_sqlite_tier_db(tier_db)
+    except core_tier_store.TierStoreError as exc:
+        raise HubError(
+            exc.error_code,
+            f"重建持久化预算库失败: {exc.error_code}",
+            retryable=exc.retryable,
+        ) from exc
+    mark_tier_store_initialized(state_db)
+    return {"action": "reinitialized"}
