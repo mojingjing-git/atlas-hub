@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mojingjing-atlas-hub"
+version = "0.1.0"
+description = "Subprocess-isolated dynamic MCP hub with stable 4-tool facade, contract handshake, and generational hot-reload for Atlas worlds"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = ["mcp", "atlas", "hub", "hot-reload", "knowledge-base"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+]
+dependencies = [
+    "mojingjing-atlas-core>=0.1.2,<0.2.0",
+    "mcp>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+atlas-hub = "atlas_hub.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["atlas_hub*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

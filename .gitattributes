@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.ps1 text eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.sqlite binary
+*.db binary
+*.png binary
+*.jpg binary
+*.webp binary
