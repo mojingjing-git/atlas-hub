@@ -33,6 +33,7 @@ class WorldSlot:
     active: WorldGeneration | None = None
     startup_task: asyncio.Task[WorldGeneration] | None = None
     reload_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    publish_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     applied_token: VersionToken | None = None
     last_failed_token: VersionToken | None = None
     last_error: str | None = None
@@ -53,6 +54,11 @@ class WorldSlot:
         if self.last_error is not None:
             return "failed"
         return "stopped"
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 class HubManager:
@@ -109,10 +115,16 @@ class HubManager:
             for wid in self._approved.worlds:
                 self._slots[wid] = WorldSlot(world_id=wid)
             if any(w.enabled and w.tier_store == "persistent" for w in self._approved.worlds.values()):
-                core_tier_store.init_sqlite_tier_db(self.tier_db)
+                # 普通 serve 绝不自动创建或恢复缺失或损坏的持久化预算库
                 try:
-                    core_tier_store.purge_expired_global(self.tier_db, batch_limit=256)
-                except core_tier_store.TierStoreError:
+                    state.verify_existing_tier_db(self.tier_db)
+                    if not state.is_tier_store_initialized(self.state_db):
+                        state.mark_tier_store_initialized(self.state_db)
+                    try:
+                        core_tier_store.purge_expired_global(self.tier_db, batch_limit=256)
+                    except core_tier_store.TierStoreError:
+                        pass
+                except HubError:
                     pass
 
     @property
@@ -233,7 +245,14 @@ class HubManager:
         *,
         target_token: VersionToken,
     ) -> WorldGeneration:
+        if self._closed:
+            raise HubError("HUB_SHUTTING_DOWN", "Atlas Hub 正在关闭", world=world_cfg.world_id, retryable=False)
+        if world_cfg.tier_store == "persistent":
+            # 启动持久化世界前按非创建模式验证预算库，严禁隐式重建空库
+            state.verify_existing_tier_db(self.tier_db)
         async with self._cold_start_sem:
+            if self._closed:
+                raise HubError("HUB_SHUTTING_DOWN", "Atlas Hub 正在关闭", world=world_cfg.world_id, retryable=False)
             self._gen_seq += 1
             gen_id = self._gen_seq
             defaults = self._approved.defaults
@@ -252,16 +271,92 @@ class HubManager:
                 drain_timeout_sec=float(defaults.drain_timeout_sec),
                 on_unhealthy=self._on_gen_unhealthy,
             )
-            slot = self._slots[world_cfg.world_id]
-            slot.spawn_count += 1
+            slot = self._slots.get(world_cfg.world_id)
+            if slot is not None:
+                slot.spawn_count += 1
             try:
-                snap = await gen.wait_ready()
+                await gen.wait_ready()
             except BaseException:
                 await gen.drain_and_close(timeout_sec=1.0)
                 raise
-            slot.last_known_revision = snap.data_revision
-            slot.last_known_tier_continuity = snap.tier_continuity
             return gen
+
+    async def _publish_candidate(
+        self,
+        *,
+        world_id: str,
+        slot: WorldSlot,
+        wcfg: WorldConfig,
+        target_token: VersionToken,
+        cand: WorldGeneration,
+        force: bool = False,
+    ) -> tuple[str, WorldGeneration | None]:
+        """冷启动、热重载与自动恢复共用的单一原子代际发布入口。"""
+        to_close: WorldGeneration | None = None
+        to_drain_old: WorldGeneration | None = None
+        outcome: tuple[str, WorldGeneration | None]
+
+        async with slot.publish_lock:
+            if self._closed:
+                to_close = cand
+                outcome = ("rejected_closed", None)
+            else:
+                self._refresh_approved_snapshot_only()
+                cur_slot = self._slots.get(world_id)
+                cur_wcfg = self._approved.worlds.get(world_id)
+                if cur_slot is not slot or cur_wcfg is None or not cur_wcfg.enabled:
+                    to_close = cand
+                    outcome = ("rejected_disabled", None)
+                elif (
+                    target_token[0] != self._approved_revision
+                    or cur_wcfg.runtime_fingerprint() != wcfg.runtime_fingerprint()
+                ):
+                    to_close = cand
+                    if (
+                        slot.active is not None
+                        and slot.active.is_usable
+                        and slot.applied_token is not None
+                        and slot.applied_token > target_token
+                    ):
+                        outcome = ("superseded_active", slot.active)
+                    else:
+                        outcome = ("superseded_retry", None)
+                elif slot.applied_token is not None and target_token < slot.applied_token:
+                    to_close = cand
+                    if slot.active is not None and slot.active.is_usable:
+                        outcome = ("superseded_active", slot.active)
+                    else:
+                        outcome = ("superseded_retry", None)
+                elif (
+                    not force
+                    and slot.active is not None
+                    and slot.active.is_usable
+                    and slot.applied_token == target_token
+                ):
+                    to_close = cand
+                    outcome = ("superseded_active", slot.active)
+                elif not cand.is_usable:
+                    to_close = cand
+                    outcome = ("superseded_retry", None)
+                else:
+                    to_drain_old = slot.active if slot.active is not cand else None
+                    slot.active = cand
+                    slot.applied_token = target_token
+                    if cand.snapshot is not None:
+                        slot.last_known_revision = cand.snapshot.data_revision
+                        slot.last_known_tier_continuity = cand.snapshot.tier_continuity
+                    if slot.last_failed_token is None or target_token >= slot.last_failed_token:
+                        slot.last_failed_token = None
+                        slot.last_error = None
+                        slot.fail_streak = 0
+                        slot.next_retry_at = 0.0
+                    outcome = ("published", cand)
+
+        if to_drain_old is not None:
+            self._schedule_drain(to_drain_old)
+        if to_close is not None:
+            await to_close.drain_and_close(timeout_sec=2.0)
+        return outcome
 
     async def _apply_world_reload(
         self,
@@ -271,46 +366,69 @@ class HubManager:
         warm: bool,
         force: bool = False,
     ) -> tuple[bool, str | None]:
-        """对单个世界执行蓝绿代际切换；候选失败时保留原可用代继续服务，不提前推进 applied_token。"""
+        """对单个世界执行蓝绿代际切换；候选失败时保留原可用代继续服务，且通过单一发布入口防旧代回写。"""
         slot = self._slots.get(world_id)
         wcfg = self._approved.worlds.get(world_id)
         if slot is None or wcfg is None or not wcfg.enabled:
             return False, "WORLD_DISABLED"
 
         async with slot.reload_lock:
-            # 再次核查：可能并发请求已把本世界切到目标或更高版本
-            if not force and slot.active is not None and slot.active.is_usable and slot.applied_token == target_token:
+            cur_slot = self._slots.get(world_id)
+            cur_wcfg = self._approved.worlds.get(world_id)
+            if cur_slot is not slot or cur_wcfg is None or not cur_wcfg.enabled:
+                return False, "WORLD_DISABLED"
+            # 并发请求可能已把本世界切到目标或更高版本
+            if (
+                not force
+                and slot.active is not None
+                and slot.active.is_usable
+                and slot.applied_token is not None
+                and slot.applied_token >= target_token
+            ):
                 return True, None
             if slot.active is None and not warm:
-                slot.applied_token = target_token
-                slot.last_failed_token = None
-                slot.last_error = None
-                slot.fail_streak = 0
+                async with slot.publish_lock:
+                    if slot.active is None and (slot.applied_token is None or target_token > slot.applied_token):
+                        slot.applied_token = target_token
+                        if slot.last_failed_token is None or target_token >= slot.last_failed_token:
+                            slot.last_failed_token = None
+                            slot.last_error = None
+                            slot.fail_streak = 0
                 return True, None
 
-            old = slot.active
             try:
-                cand = await self._spawn_generation(wcfg, target_token=target_token)
+                cand = await self._spawn_generation(cur_wcfg, target_token=target_token)
             except BaseException as exc:
-                slot.fail_streak += 1
-                backoff = min(self._retry_base_sec * (2 ** (slot.fail_streak - 1)), self._retry_max_sec)
-                slot.last_failed_token = target_token
-                slot.next_retry_at = time.monotonic() + backoff
-                slot.last_error = exc.error_code if isinstance(exc, HubError) else type(exc).__name__
-                return False, slot.last_error
+                err_code = exc.error_code if isinstance(exc, HubError) else type(exc).__name__
+                async with slot.publish_lock:
+                    if slot.applied_token is None or target_token > slot.applied_token:
+                        slot.fail_streak += 1
+                        backoff = min(self._retry_base_sec * (2 ** (slot.fail_streak - 1)), self._retry_max_sec)
+                        slot.last_failed_token = target_token
+                        slot.next_retry_at = time.monotonic() + backoff
+                        slot.last_error = err_code
+                return False, err_code
 
-            slot.active = cand
-            slot.applied_token = target_token
-            slot.last_failed_token = None
-            slot.last_error = None
-            slot.fail_streak = 0
-            slot.next_retry_at = 0.0
-            if old is not None:
-                self._schedule_drain(old)
-            return True, None
+            outcome_kind, _ = await self._publish_candidate(
+                world_id=world_id,
+                slot=slot,
+                wcfg=cur_wcfg,
+                target_token=target_token,
+                cand=cand,
+                force=force,
+            )
+            if outcome_kind in ("published", "superseded_active"):
+                return True, None
+            if outcome_kind == "rejected_disabled":
+                return False, "WORLD_DISABLED"
+            if outcome_kind == "rejected_closed":
+                return False, "HUB_SHUTTING_DOWN"
+            return False, "GENERATION_SUPERSEDED"
 
     async def ensure_world_ready(self, world_id: str) -> WorldGeneration:
-        """确保目标世界处于可用且与最新批准 epoch 同步的代际（含单飞冷启动与失败自愈追平）。"""
+        """确保目标世界处于可用且与最新批准 epoch 同步的代际（含单飞受盾冷启动、原子发布与失败自愈追平）。"""
+        if self._closed:
+            raise HubError("HUB_SHUTTING_DOWN", "Atlas Hub 正在关闭", world=world_id, retryable=False)
         _, epochs = self._refresh_approved_snapshot_only()
         wcfg = self._approved.worlds.get(world_id)
         if wcfg is None or not wcfg.enabled:
@@ -321,37 +439,72 @@ class HubManager:
 
         # 已在运行但存在更新的 epoch：尝试蓝绿切换（若处于退避窗口则暂继续服务旧代，到点自动追平 H40）
         if slot.active is not None and slot.active.is_usable:
-            if slot.applied_token != target_token:
+            if slot.applied_token is None or slot.applied_token < target_token:
                 now = time.monotonic()
                 if slot.last_failed_token != target_token or now >= slot.next_retry_at:
                     await self._apply_world_reload(world_id, target_token=target_token, warm=True)
             if slot.active is not None and slot.active.is_usable:
                 return slot.active
 
-        # 冷启动单飞：32 并发请求只产生 1 个启动任务（P01 / H25）
+        # 冷启动单飞：32 并发请求只产生 1 个启动任务，且单个等待者取消不会打断共享启动（H25 / H49）
         if slot.startup_task is None or slot.startup_task.done():
             async def _cold_start() -> WorldGeneration:
-                self._evict_lru_idle_if_needed(exclude_world=world_id)
-                try:
-                    gen = await self._spawn_generation(wcfg, target_token=target_token)
-                except BaseException as exc:
-                    slot.fail_streak += 1
-                    slot.last_failed_token = target_token
-                    slot.last_error = exc.error_code if isinstance(exc, HubError) else type(exc).__name__
-                    backoff = min(self._retry_base_sec * (2 ** (slot.fail_streak - 1)), self._retry_max_sec)
-                    slot.next_retry_at = time.monotonic() + backoff
-                    raise
-                slot.active = gen
-                slot.applied_token = target_token
-                slot.last_failed_token = None
-                slot.last_error = None
-                slot.fail_streak = 0
-                slot.next_retry_at = 0.0
-                return gen
+                for _attempt in range(2):
+                    _, latest_epochs = self._refresh_approved_snapshot_only()
+                    cur_slot = self._slots.get(world_id)
+                    cur_wcfg = self._approved.worlds.get(world_id)
+                    if self._closed:
+                        raise HubError("HUB_SHUTTING_DOWN", "Atlas Hub 正在关闭", world=world_id, retryable=False)
+                    if cur_slot is not slot or cur_wcfg is None or not cur_wcfg.enabled:
+                        raise HubError("WORLD_NOT_FOUND", f"未找到已启用世界: {world_id}", world=world_id)
+                    cur_token = self._desired_token(world_id, latest_epochs)
+                    if (
+                        slot.active is not None
+                        and slot.active.is_usable
+                        and (slot.applied_token is None or slot.applied_token >= cur_token)
+                    ):
+                        return slot.active
 
-            slot.startup_task = asyncio.create_task(_cold_start(), name=f"atlas-hub-coldstart-{world_id}")
+                    self._evict_lru_idle_if_needed(exclude_world=world_id)
+                    try:
+                        gen = await self._spawn_generation(cur_wcfg, target_token=cur_token)
+                    except BaseException as exc:
+                        async with slot.publish_lock:
+                            if slot.applied_token is None or cur_token > slot.applied_token:
+                                slot.fail_streak += 1
+                                slot.last_failed_token = cur_token
+                                slot.last_error = exc.error_code if isinstance(exc, HubError) else type(exc).__name__
+                                backoff = min(self._retry_base_sec * (2 ** (slot.fail_streak - 1)), self._retry_max_sec)
+                                slot.next_retry_at = time.monotonic() + backoff
+                        raise
 
-        return await slot.startup_task
+                    outcome_kind, published = await self._publish_candidate(
+                        world_id=world_id,
+                        slot=slot,
+                        wcfg=cur_wcfg,
+                        target_token=cur_token,
+                        cand=gen,
+                        force=False,
+                    )
+                    if outcome_kind in ("published", "superseded_active") and published is not None:
+                        return published
+                    if outcome_kind == "rejected_closed":
+                        raise HubError("HUB_SHUTTING_DOWN", "Atlas Hub 正在关闭", world=world_id, retryable=False)
+                    if outcome_kind == "rejected_disabled":
+                        raise HubError("WORLD_NOT_FOUND", f"世界 {world_id} 已被禁用或移除", world=world_id)
+                raise HubError(
+                    "GENERATION_SUPERSEDED",
+                    f"世界 {world_id} 冷启动期间配置或纪元连续变化，请重试",
+                    world=world_id,
+                    retryable=True,
+                    retry_safe=True,
+                )
+
+            task = asyncio.create_task(_cold_start(), name=f"atlas-hub-coldstart-{world_id}")
+            task.add_done_callback(_consume_task_exception)
+            slot.startup_task = task
+
+        return await asyncio.shield(slot.startup_task)
 
     def list_worlds_view(self) -> dict[str, Any]:
         """只读列出所有已批准世界（不启动任何未加载世界 H05，不返回 command/env/contract_id）。"""
@@ -391,6 +544,12 @@ class HubManager:
             "world_count": len(items),
             "worlds": items,
         }
+        if any(w.enabled and w.tier_store == "persistent" for w in self._approved.worlds.values()):
+            try:
+                if not self.tier_db.is_file() or self.tier_db.stat().st_size == 0:
+                    out["tier_store_error"] = "TIER_STORE_MISSING"
+            except OSError:
+                out["tier_store_error"] = "TIER_STORE_ERROR"
         if draft.has_unapproved_changes:
             out["pending_unapproved_config"] = True
             if draft.parse_error:
@@ -571,7 +730,9 @@ class HubManager:
                     force_switch = True
             else:
                 if not is_running and not warm:
-                    slot.applied_token = target_token
+                    async with slot.publish_lock:
+                        if slot.active is None and (slot.applied_token is None or target_token > slot.applied_token):
+                            slot.applied_token = target_token
                     unchanged.append(wid)
                     continue
 
@@ -644,14 +805,18 @@ class HubManager:
                 await self._reaper_task
             except BaseException:
                 pass
+        startup_tasks: list[asyncio.Task[Any]] = []
         closers = []
         for slot in list(self._slots.values()):
             if slot.startup_task is not None and not slot.startup_task.done():
                 slot.startup_task.cancel()
+                startup_tasks.append(slot.startup_task)
             gen = slot.active
             slot.active = None
             if gen is not None:
                 closers.append(gen.drain_and_close(timeout_sec=3.0))
+        if startup_tasks:
+            await asyncio.gather(*startup_tasks, return_exceptions=True)
         if closers:
             await asyncio.gather(*closers, return_exceptions=True)
         if self._drain_tasks:

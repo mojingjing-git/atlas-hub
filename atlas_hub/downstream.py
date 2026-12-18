@@ -14,8 +14,26 @@ from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult, GetPromptResult
 
 from .config import WorldConfig, build_child_env, resolve_world_launch_args
-from .contracts import WorldContractSnapshot, build_contract_snapshot
+from .contracts import (
+    WorldContractSnapshot,
+    build_contract_snapshot,
+    validate_persistent_capabilities,
+)
 from .errors import HubError
+
+
+def _extract_hub_error(exc: BaseException) -> HubError | None:
+    """从单异常或 anyio TaskGroup 包装的异常组中提取原始 HubError（兼容 Python 3.10+）。"""
+    if isinstance(exc, HubError):
+        return exc
+    sub_excs = getattr(exc, "exceptions", None)
+    if isinstance(sub_excs, tuple):
+        for sub in sub_excs:
+            if isinstance(sub, BaseException):
+                found = _extract_hub_error(sub)
+                if found is not None:
+                    return found
+    return None
 
 
 @dataclass
@@ -83,7 +101,7 @@ class WorldGeneration:
         return self._accepting and not self.draining and not self.closed and not self.failed
 
     def _mark_unhealthy_sync(self) -> None:
-        """严格遵循 R67 退出前序：先停收 -> 标 draining/failed -> 通知 Slot 摘除失效代。"""
+        """严格按退出前序停收、标记 draining/failed，再通知 Slot 摘除失效代。"""
         was_active = self._accepting or not self.draining
         self._accepting = False
         self.draining = True
@@ -169,6 +187,14 @@ class WorldGeneration:
                         experimental_capabilities=caps_dump.get("experimental"),
                         snapshot_pointer_revision=snap_ptr_rev,
                     )
+                    # persistent 模式必须实证验证下游具备 SQLite 门禁能力，否则禁止进入 READY
+                    try:
+                        validate_persistent_capabilities(self.world_cfg, snap)
+                    except HubError as cap_err:
+                        self._mark_unhealthy_sync()
+                        if not self._ready_fut.done():
+                            self._ready_fut.set_exception(cap_err)
+                        return
                     self.snapshot = snap
                     self._accepting = True
                     self.last_used = time.monotonic()
@@ -196,7 +222,7 @@ class WorldGeneration:
                             if not job.fut.done():
                                 job.fut.set_result(res)
                         except asyncio.TimeoutError:
-                            # 严格遵循 R67 退出顺序：先停收与摘除失效代，再唤醒当前 Future，再清队列
+                            # 先停收并摘除失效代，再唤醒当前 Future，最后清空等待队列
                             self._mark_unhealthy_sync()
                             if not job.fut.done():
                                 job.fut.set_exception(
@@ -248,16 +274,12 @@ class WorldGeneration:
         except BaseException as exc:
             self._mark_unhealthy_sync()
             if not self._ready_fut.done():
-                err = (
-                    exc
-                    if isinstance(exc, HubError)
-                    else HubError(
-                        "STARTUP_FAILED",
-                        f"世界启动失败: {type(exc).__name__}",
-                        world=self.world_cfg.world_id,
-                        retryable=True,
-                        retry_safe=True,
-                    )
+                err = _extract_hub_error(exc) or HubError(
+                    "STARTUP_FAILED",
+                    f"世界启动失败: {type(exc).__name__}",
+                    world=self.world_cfg.world_id,
+                    retryable=True,
+                    retry_safe=True,
                 )
                 self._ready_fut.set_exception(err)
         finally:

@@ -10,12 +10,54 @@ from typing import Any
 
 from atlas_core import budget as core_budget
 from atlas_core import codec
+from atlas_core import tier_store as core_tier_store
 
 from .config import WorldConfig
 from .errors import HubError
 
 DEFAULT_DESCRIBE_SUMMARY_MAX_BYTES = 8192
 DEFAULT_DESCRIBE_SCHEMA_MAX_BYTES = 16384
+
+
+def validate_persistent_capabilities(
+    world_cfg: WorldConfig,
+    snap: WorldContractSnapshot,
+) -> None:
+    """当世界配置为 tier_store='persistent' 时强制验证下游具备跨进程 SQLite 门禁能力。"""
+    if world_cfg.tier_store != "persistent":
+        return
+    cap = snap.atlas_capabilities
+    if not isinstance(cap, Mapping) or not cap:
+        raise HubError(
+            "TIER_CONTINUITY_UNAVAILABLE",
+            f"世界 {world_cfg.world_id} 要求持久化门禁，但下游未声明 experimental.atlas 能力",
+            world=world_cfg.world_id,
+            retryable=False,
+        )
+    if cap.get("tier_enabled") is not True or cap.get("tier_store") != "sqlite":
+        raise HubError(
+            "TIER_CONTINUITY_UNAVAILABLE",
+            f"世界 {world_cfg.world_id} 要求持久化 SQLite 门禁，但下游实际状态为 "
+            f"tier_enabled={cap.get('tier_enabled')!r}, tier_store={cap.get('tier_store')!r}",
+            world=world_cfg.world_id,
+            retryable=False,
+        )
+    proto = cap.get("tier_store_protocol")
+    if isinstance(proto, bool) or proto != core_tier_store.TIER_STORE_PROTOCOL_VERSION:
+        raise HubError(
+            "TIER_PROTOCOL_UNSUPPORTED",
+            f"世界 {world_cfg.world_id} 下游门禁存储协议版本不受支持: {proto!r}",
+            world=world_cfg.world_id,
+            retryable=False,
+        )
+    policy = cap.get("tier_policy_version")
+    if isinstance(policy, bool) or policy != core_tier_store.TIER_POLICY_VERSION:
+        raise HubError(
+            "TIER_POLICY_MISMATCH",
+            f"世界 {world_cfg.world_id} 下游门禁策略版本不一致: {policy!r}",
+            world=world_cfg.world_id,
+            retryable=False,
+        )
 
 
 def _normalize_tools(raw_tools: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
@@ -183,10 +225,47 @@ def build_contract_snapshot(
     )
 
 
+def _compact_param_type(prop: Mapping[str, Any], *, include_bounds: bool) -> str:
+    """将单参数 JSON Schema 压缩为紧凑类型签名（str / int / bool / str[] / enum(...)）。"""
+    enum_vals = prop.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+        if include_bounds and len(enum_vals) <= 6:
+            joined = "|".join(str(v) for v in enum_vals)
+            if len(joined) <= 44:
+                return f"enum({joined})"
+        return "enum"
+    raw_type = prop.get("type")
+    if isinstance(raw_type, list):
+        raw_type = next((t for t in raw_type if t != "null"), "any")
+    type_map = {
+        "string": "str",
+        "integer": "int",
+        "number": "num",
+        "boolean": "bool",
+        "object": "obj",
+    }
+    if raw_type == "array":
+        items = prop.get("items")
+        item_t = type_map.get(str(items.get("type") or ""), "any") if isinstance(items, Mapping) else "any"
+        return f"{item_t}[]"
+    base = type_map.get(str(raw_type or ""), "any")
+    if include_bounds and base in ("int", "num"):
+        lo = prop.get("minimum")
+        hi = prop.get("maximum")
+        if lo is not None and hi is not None:
+            return f"{base}({lo}..{hi})"
+        if lo is not None:
+            return f"{base}(>={lo})"
+        if hi is not None:
+            return f"{base}(<={hi})"
+    return base
+
+
 def _summarize_tool(
     tool: Mapping[str, Any],
     *,
     desc_chars: int,
+    param_mode: str,
     include_enums: bool,
 ) -> dict[str, Any]:
     schema = tool.get("inputSchema") or {}
@@ -201,10 +280,23 @@ def _summarize_tool(
     else:
         summary = first_line
 
+    if param_mode == "typed_bounds":
+        params_repr: Any = {
+            str(pk): _compact_param_type(pv, include_bounds=True) if isinstance(pv, Mapping) else "any"
+            for pk, pv in sorted(props.items())
+        }
+    elif param_mode == "typed":
+        params_repr = {
+            str(pk): _compact_param_type(pv, include_bounds=False) if isinstance(pv, Mapping) else "any"
+            for pk, pv in sorted(props.items())
+        }
+    else:
+        params_repr = sorted(str(k) for k in props.keys())
+
     entry: dict[str, Any] = {
         "name": str(tool.get("name") or ""),
         "required": required,
-        "params": sorted(str(k) for k in props.keys()),
+        "params": params_repr,
     }
     if summary:
         entry["summary"] = summary
@@ -225,8 +317,8 @@ def build_describe_summary(
 ) -> dict[str, Any]:
     """构造分层紧凑世界契约摘要（默认 <= 8 KiB）。
 
-    绝不静默截断完整领域 instructions；若预算连完整契约最低语义都无法容纳，
-    返回可重试 PAGE_OVERFLOW 且不发放可用 contract_id。
+    优先保留完整领域 instructions 与紧凑参数类型签名；空间受限时逐步压缩冗余描述，
+    若连完整契约最低语义都无法容纳，返回可重试 PAGE_OVERFLOW 且不发放可用 contract_id。
     """
     eff_mb = DEFAULT_DESCRIBE_SUMMARY_MAX_BYTES if max_bytes is None else max_bytes
     eff_mb = core_budget.parse_max_bytes(eff_mb)
@@ -244,7 +336,12 @@ def build_describe_summary(
         for p in snap.prompts
     ]
 
-    def _assemble(desc_chars: int, include_enums: bool, include_prompts_args: bool) -> dict[str, Any]:
+    def _assemble(
+        desc_chars: int,
+        param_mode: str,
+        include_enums: bool,
+        include_prompts_args: bool,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "world": snap.world_id,
             "title": snap.title,
@@ -257,7 +354,12 @@ def build_describe_summary(
             "tier_continuity": snap.tier_continuity,
             "instructions": snap.instructions,
             "tools": [
-                _summarize_tool(t, desc_chars=desc_chars, include_enums=include_enums)
+                _summarize_tool(
+                    t,
+                    desc_chars=desc_chars,
+                    param_mode=param_mode,
+                    include_enums=include_enums,
+                )
                 for t in snap.tools
             ],
             "prompts": (
@@ -273,21 +375,22 @@ def build_describe_summary(
         }
         return payload
 
-    # 逐档收敛工具说明长度，但始终保留完整 instructions、全部工具名/必填项/参数列表
-    for desc_chars, include_enums, include_prompts_args in (
-        (160, True, True),
-        (100, True, True),
-        (80, False, True),
-        (40, False, True),
-        (0, False, True),
-        (0, False, False),
+    # 优先保完整 instructions 与紧凑参数类型，逐步收缩工具描述文字
+    for desc_chars, param_mode, include_enums, include_prompts_args in (
+        (140, "typed_bounds", True, True),
+        (90, "typed_bounds", False, True),
+        (50, "typed_bounds", False, True),
+        (0, "typed_bounds", False, True),
+        (0, "typed", False, True),
+        (0, "names", False, True),
+        (0, "names", False, False),
     ):
-        cand = _assemble(desc_chars, include_enums, include_prompts_args)
+        cand = _assemble(desc_chars, param_mode, include_enums, include_prompts_args)
         if codec.utf8_byte_len(cand) <= eff_mb:
             return cand
 
     # 最低必需契约（含完整 instructions 与工具名）仍超预算 -> 拒发 contract_id，返回 PAGE_OVERFLOW
-    min_cand = _assemble(0, False, False)
+    min_cand = _assemble(0, "names", False, False)
     min_bytes = codec.utf8_byte_len(min_cand)
     err = core_budget.page_overflow_error(
         max_bytes=eff_mb,
