@@ -32,6 +32,7 @@ atlas-hub disable <world>
 atlas-hub remove <world>
 atlas-hub apply                 # 批准发布 hub.json 快照并同步递增 epoch
 atlas-hub reload [--world <id>] # 通知所有活跃 Hub 实例在下一次请求同步重载
+atlas-hub repair-tier-store --yes # 本地管理员显式修复缺失或损坏的持久化预算库
 atlas-hub import-magpie [--write --apply]
 atlas-hub discover              # 静态扫描已安装的 Atlas 包元数据
 ```

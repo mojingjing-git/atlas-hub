@@ -10,11 +10,11 @@
 
 ## 下游原生门禁 + 共享 SQLite 预算存储
 
-研究预算校验与零扣次领域预校验留在各游戏原生 `TierBudgetGate` 中，Hub 启动子进程时通过受控环境变量装配 `atlas-core` 提供的独立 `SQLiteTierStore`（按逻辑部署身份 `hub_id/world_id` 隔离），并在初始化能力声明 `experimental.atlas` 中核验下游真实存储类型，兼顾跨重载额度连续性与零扣次预校验精度。
+研究预算校验与零扣次领域预校验留在各游戏原生 `TierBudgetGate` 中，Hub 启动子进程时通过受控环境变量装配 `atlas-core` 提供的独立 `SQLiteTierStore`（按逻辑部署身份 `hub_id/world_id` 隔离），并在初始化能力声明 `experimental.atlas` 中强制验证下游真实启用了兼容版本的 SQLite 门禁；验证失败的候选代禁止进入就绪状态。控制面状态库记录预算库初始化标记，普通启动与普通 `apply` 均以非创建模式打开并校验已有预算库，缺失或损坏时 fail-closed 拒绝，避免意外丢失文件导致额度静默重置。
 
-## 蓝绿代际切换与跨实例 epoch 自愈
+## 蓝绿代际切换、单一原子发布与跨实例 epoch 自愈
 
-每个 `WorldSlot` 重载时先拉起候选代进程并完成握手与工具表校验，再原子切换活跃引用并将旧代置入排空阶段；新代启动失败时保留原可用代继续服务。多客户端并存的多个 Hub 实例通过 `hub_state.sqlite` 的 `reload_epochs` 协同同步，按世界独立追踪 `desired_epoch` 与 `applied_epoch`，仅在候选切换成功后推进 `applied_epoch`，失败后按有界退避自动追平。
+每个 `WorldSlot` 重载时先拉起候选代进程并完成握手、工具表与持久化能力校验，冷启动与热重载共用单一原子代际发布入口，按批准版本号与 epoch 严格单调推进活跃代并立即关闭过期候选，新代启动失败时保留原可用代继续服务。并发冷启动采用单飞共享任务并屏蔽单个等待者的取消传播。多客户端并存的多个 Hub 实例通过 `hub_state.sqlite` 的 `reload_epochs` 协同同步，按世界独立追踪 `desired_epoch` 与 `applied_epoch`，仅在候选切换成功后推进 `applied_epoch`，失败后按有界退避自动追平。
 
 ## 共享世界观作品拆分为独立世界
 

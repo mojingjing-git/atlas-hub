@@ -8,8 +8,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from atlas_core import tier_store as core_tier_store
-
 from . import __version__, config, discovery, registry, server, state
 from .errors import HubError
 
@@ -26,7 +24,7 @@ def _apply_cfg_locally(cfg_path: Path, st_dir: Path, cfg: config.HubConfig) -> d
     s_db = config.state_db_path(st_dir)
     t_db = config.tier_db_path(st_dir)
     if any(w.enabled and w.tier_store == "persistent" for w in cfg.worlds.values()):
-        core_tier_store.init_sqlite_tier_db(t_db)
+        state.ensure_tier_store_for_apply(s_db, t_db, allow_reinit=False)
     approved, epochs = state.apply_approved_config(s_db, cfg)
     return {
         "status": "applied",
@@ -36,6 +34,12 @@ def _apply_cfg_locally(cfg_path: Path, st_dir: Path, cfg: config.HubConfig) -> d
         "worlds": sorted(cfg.worlds.keys()),
         "epochs": epochs,
     }
+
+
+def _inspect_prior_draft(cfg_path: Path, st_dir: Path) -> registry.DraftCheckResult:
+    s_db = config.state_db_path(st_dir)
+    approved = state.load_approved_config(s_db)
+    return registry.inspect_draft_file(cfg_path, approved.config if approved else None)
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
@@ -115,6 +119,7 @@ def _cmd_reload(args: argparse.Namespace) -> int:
 
 def _cmd_add(args: argparse.Namespace) -> int:
     cfg_path, st_dir = _resolve_paths(args)
+    prior_draft = _inspect_prior_draft(cfg_path, st_dir)
     base = config.load_hub_config_file(cfg_path) if cfg_path.is_file() else config.HubConfig()
     env_map: dict[str, str] = {}
     for item in args.env or []:
@@ -145,15 +150,25 @@ def _cmd_add(args: argparse.Namespace) -> int:
     raw["worlds"][args.world] = new_world
     updated = config.parse_hub_config_dict(raw)
     config.write_hub_config_atomic(cfg_path, updated)
-    res: dict[str, Any] = {"written": str(cfg_path), "world": args.world}
+    res: dict[str, Any] = {"written": str(cfg_path), "world": args.world, "applied": False}
     if not args.no_apply:
-        res["apply"] = _apply_cfg_locally(cfg_path, st_dir, updated)
+        if prior_draft.has_unapproved_changes:
+            res["pending_unapproved_changes"] = True
+            res["pending_unapproved_worlds"] = list(prior_draft.unapproved_worlds)
+            res["warning"] = (
+                "检测到 hub.json 此前已存在其他未批准变更，本次命令仅写入草稿而未自动批准发布；"
+                "请核对后运行 `atlas-hub apply` 显式审批全部变更。"
+            )
+        else:
+            res["apply"] = _apply_cfg_locally(cfg_path, st_dir, updated)
+            res["applied"] = True
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
 
 def _cmd_toggle_or_remove(args: argparse.Namespace, *, op: str) -> int:
     cfg_path, st_dir = _resolve_paths(args)
+    prior_draft = _inspect_prior_draft(cfg_path, st_dir)
     base = config.load_hub_config_file(cfg_path)
     raw = base.to_dict()
     if args.world not in raw["worlds"]:
@@ -166,10 +181,43 @@ def _cmd_toggle_or_remove(args: argparse.Namespace, *, op: str) -> int:
         raw["worlds"][args.world]["enabled"] = False
     updated = config.parse_hub_config_dict(raw)
     config.write_hub_config_atomic(cfg_path, updated)
-    res: dict[str, Any] = {"operation": op, "world": args.world}
+    res: dict[str, Any] = {"operation": op, "world": args.world, "applied": False}
     if not args.no_apply:
-        res["apply"] = _apply_cfg_locally(cfg_path, st_dir, updated)
+        if prior_draft.has_unapproved_changes:
+            res["pending_unapproved_changes"] = True
+            res["pending_unapproved_worlds"] = list(prior_draft.unapproved_worlds)
+            res["warning"] = (
+                "检测到 hub.json 此前已存在其他未批准变更，本次单世界操作仅写入草稿而未自动批准发布；"
+                "请核对后运行 `atlas-hub apply` 显式审批全部变更。"
+            )
+        else:
+            res["apply"] = _apply_cfg_locally(cfg_path, st_dir, updated)
+            res["applied"] = True
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_repair_tier_store(args: argparse.Namespace) -> int:
+    if not args.yes:
+        raise HubError(
+            "CONFIRMATION_REQUIRED",
+            "显式修复或重建持久化预算库需要本地管理员传入 --yes 确认。",
+        )
+    _, st_dir = _resolve_paths(args)
+    s_db = config.state_db_path(st_dir)
+    t_db = config.tier_db_path(st_dir)
+    outcome = state.ensure_tier_store_for_apply(s_db, t_db, allow_reinit=True)
+    print(
+        json.dumps(
+            {
+                "status": outcome["action"],
+                "tier_db": str(t_db),
+                "state_db": str(s_db),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -219,12 +267,23 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                     "tier_store": w.tier_store,
                 }
             )
+    tier_initialized = state.is_tier_store_initialized(s_db)
+    if tier_initialized or t_db.exists():
+        try:
+            state.verify_existing_tier_db(t_db)
+            tier_status = "ok"
+        except HubError as exc:
+            tier_status = exc.error_code
+    else:
+        tier_status = "not_initialized"
     report = {
         "version": __version__,
         "config_path": str(cfg_path),
         "config_exists": cfg_path.is_file(),
         "state_db_exists": s_db.is_file(),
         "tier_db_exists": t_db.is_file(),
+        "tier_db_initialized": tier_initialized,
+        "tier_db_status": tier_status,
         "approved_registry_revision": approved.revision if approved else 0,
         "pending_unapproved_changes": draft.has_unapproved_changes,
         "draft_parse_error": draft.parse_error,
@@ -279,7 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     padd.add_argument("--tier-store", choices=["persistent", "memory"], default="persistent")
     padd.add_argument("--env", action="append", help="子进程环境变量 KEY=VALUE（可重复）")
     padd.add_argument("--no-apply", action="store_true", help="仅写入 hub.json，暂不批准发布")
-    padd.add_argument("cmd_args", nargs=argparse.REMAINDER, help="传给下游命令的参数（置于 -- 之后）")
+    padd.add_argument("cmd_args", nargs="*", help="传给下游命令的参数（置于 -- 之后）")
     padd.set_defaults(func=_cmd_add)
 
     for op_name, help_txt in (
@@ -301,6 +360,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     pdisc = sub.add_parser("discover", parents=[common], help="静态扫描本机已安装的 Atlas 包元数据（不导入执行代码）")
     pdisc.set_defaults(func=_cmd_discover)
+
+    prep = sub.add_parser(
+        "repair-tier-store",
+        parents=[common],
+        help="本地管理员显式修复或重建缺失/损坏的持久化预算库（需 --yes）",
+    )
+    prep.add_argument("--yes", action="store_true", help="显式确认重建损坏或缺失的持久化预算库")
+    prep.set_defaults(func=_cmd_repair_tier_store)
 
     return p
 

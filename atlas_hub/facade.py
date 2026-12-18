@@ -23,7 +23,10 @@ HUB_SERVER_INSTRUCTIONS = (
     "1. 先调用 atlas_list_worlds 查看当前已批准启用的世界观与运行状态（不拉起未加载世界）。\n"
     "2. 进入任一世界前，必须先调用 atlas_describe_world(world=...) 完整获取该世界的研究纪律、工具清单与 contract_id。\n"
     "3. 业务查询统一通过 atlas_call(world=..., contract_id=..., tool=..., arguments={...}) 透传执行；"
-    "支持可选 expected_data_revision 防止热更新前后混用新旧语料版本。\n"
+    "支持可选 expected_data_revision 防止热更新前后混用新旧语料版本。"
+    "参数校验失败时，保持原 world、contract_id、tier 与 budget_key，按需调用 "
+    "atlas_describe_world(world=..., detail='schema', tool=...) 核对完整参数定义后修正重试；"
+    "未经用户授权不得更换预算键或升档。\n"
     "4. 下游游戏代码或语料快照更新后，可调用 atlas_reload(world=...) 在不中断当前会话的前提下触发蓝绿代际重载；"
     "新增世界或修改命令/路径须在本地终端运行 `atlas-hub apply` 批准。"
 )
