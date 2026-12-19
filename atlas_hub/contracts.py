@@ -132,6 +132,8 @@ class WorldContractSnapshot:
     tier_continuity: str
     contract_id: str
     generation: int
+    snapshot_pointer_revision: str | None = None
+    snapshot_dir: str | None = None
 
     def tool_names(self) -> tuple[str, ...]:
         return tuple(str(t.get("name") or "") for t in self.tools)
@@ -160,6 +162,7 @@ def build_contract_snapshot(
     raw_prompts: list[dict[str, Any]],
     experimental_capabilities: Mapping[str, Any] | None,
     snapshot_pointer_revision: str | None = None,
+    snapshot_dir: str | None = None,
 ) -> WorldContractSnapshot:
     tools = _normalize_tools(raw_tools)
     prompts = _normalize_prompts(raw_prompts)
@@ -222,6 +225,8 @@ def build_contract_snapshot(
         tier_continuity=tier_continuity,
         contract_id=cid,
         generation=generation,
+        snapshot_pointer_revision=snapshot_pointer_revision,
+        snapshot_dir=snapshot_dir,
     )
 
 

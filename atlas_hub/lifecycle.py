@@ -15,7 +15,7 @@ from . import registry, state
 from .config import (
     HubConfig,
     WorldConfig,
-    resolve_world_launch_args,
+    resolve_world_launch_spec,
     state_db_path,
     tier_db_path,
 )
@@ -711,8 +711,11 @@ class HubManager:
                 wcfg_cur = self._approved.worlds[wid]
                 if is_running and wcfg_cur.snapshot_pointer is not None and slot.active and slot.active.snapshot:
                     try:
-                        _, ptr_rev = resolve_world_launch_args(wcfg_cur)
-                        if ptr_rev and ptr_rev != slot.active.snapshot.data_revision:
+                        _, ptr_rev, ptr_dir = resolve_world_launch_spec(wcfg_cur)
+                        cur_snap = slot.active.snapshot
+                        if (ptr_rev and ptr_rev != cur_snap.snapshot_pointer_revision) or (
+                            ptr_dir and ptr_dir != cur_snap.snapshot_dir
+                        ):
                             snap_changed = True
                     except HubError:
                         snap_changed = True

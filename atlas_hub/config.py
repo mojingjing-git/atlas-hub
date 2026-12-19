@@ -358,11 +358,11 @@ def write_hub_config_atomic(path: Path, cfg: HubConfig) -> None:
     os.replace(tmp, path)
 
 
-def resolve_world_launch_args(world: WorldConfig) -> tuple[list[str], str | None]:
-    """解析世界启动参数；如配置了不可变快照指针 current.json，则展开 {snapshot_dir} / {snapshot_db}。"""
+def resolve_world_launch_spec(world: WorldConfig) -> tuple[list[str], str | None, str | None]:
+    """解析世界启动参数与快照指针元数据，严格校验 {snapshot_dir} / {snapshot_db} 存在性。"""
     args = list(world.args)
     if world.snapshot_pointer is None:
-        return args, None
+        return args, None, None
     ptr_path = Path(world.snapshot_pointer)
     if not ptr_path.is_file():
         raise HubError("SNAPSHOT_POINTER_MISSING", "世界快照指针文件缺失", world=world.world_id)
@@ -370,15 +370,37 @@ def resolve_world_launch_args(world: WorldConfig) -> tuple[list[str], str | None
         ptr = json.loads(ptr_path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise HubError("SNAPSHOT_POINTER_INVALID", f"快照指针解析失败: {type(exc).__name__}", world=world.world_id) from exc
-    snap_dir = str(ptr.get("work_dir") or ptr.get("snapshot_dir") or "")
-    snap_db = str(ptr.get("db_path") or "")
+    if not isinstance(ptr, dict):
+        raise HubError("SNAPSHOT_POINTER_INVALID", "快照指针 JSON 顶层必须是对象", world=world.world_id)
+    snap_dir = str(ptr.get("work_dir") or ptr.get("snapshot_dir") or "").strip()
+    snap_db = str(ptr.get("db_path") or "").strip()
     snap_rev = str(ptr.get("revision") or "").strip() or None
     if not snap_dir and snap_db:
         snap_dir = str(Path(snap_db).parent)
+
+    needs_dir = any("{snapshot_dir}" in a for a in args)
+    needs_db = any("{snapshot_db}" in a for a in args)
+    if needs_dir and not snap_dir:
+        raise HubError("SNAPSHOT_POINTER_INVALID", "快照指针缺少 work_dir / snapshot_dir", world=world.world_id)
+    if needs_db and not snap_db:
+        raise HubError("SNAPSHOT_POINTER_INVALID", "快照指针缺少 db_path", world=world.world_id)
+    if snap_dir and not Path(snap_dir).is_dir():
+        raise HubError("SNAPSHOT_DIR_MISSING", f"快照目录不存在: {snap_dir}", world=world.world_id)
+    if needs_db and snap_db and not Path(snap_db).is_file():
+        raise HubError("SNAPSHOT_DIR_MISSING", f"快照数据库不存在: {snap_db}", world=world.world_id)
+
+    resolved_dir = str(Path(snap_dir).resolve()) if snap_dir else None
+    resolved_db = str(Path(snap_db).resolve()) if snap_db else ""
     resolved_args = [
-        a.replace("{snapshot_dir}", snap_dir).replace("{snapshot_db}", snap_db)
+        a.replace("{snapshot_dir}", resolved_dir or "").replace("{snapshot_db}", resolved_db)
         for a in args
     ]
+    return resolved_args, snap_rev, resolved_dir
+
+
+def resolve_world_launch_args(world: WorldConfig) -> tuple[list[str], str | None]:
+    """解析世界启动参数；如配置了不可变快照指针 current.json，则展开 {snapshot_dir} / {snapshot_db}。"""
+    resolved_args, snap_rev, _ = resolve_world_launch_spec(world)
     return resolved_args, snap_rev
 
 

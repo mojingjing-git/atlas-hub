@@ -13,10 +13,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from atlas_hub import cli, config, facade, lifecycle, state
+from atlas_hub.errors import HubError
 
 
 def _pid_alive(pid: int) -> bool:
@@ -618,3 +620,94 @@ asyncio.run(main())
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+def test_snapshot_pointer_revision_isolated_from_downstream_build_commit(tmp_path: Path) -> None:
+    """mode='changed' 必须比对 current.json 的 snapshot_pointer_revision/snapshot_dir，不与下游 build_commit 混淆。"""
+    world_script = _write_fixture_world_script(tmp_path / "snap_world.py")
+
+    code = tmp_path / "code.py"
+    # 下游固定汇报 build_commit="commit_aaa"，与 current.json 的 revision 不同
+    code.write_text('CODE_VERSION = "v1"\nDATA_REV = "commit_aaa"\nINSTRUCTIONS = "Rule"\n', encoding="utf-8")
+
+    rel1 = tmp_path / "releases" / "snap_01"
+    rel2 = tmp_path / "releases" / "snap_02"
+    rel1.mkdir(parents=True)
+    rel2.mkdir(parents=True)
+    db1 = rel1 / "db.sqlite"
+    db2 = rel2 / "db.sqlite"
+    db1.write_text("v1", encoding="utf-8")
+    db2.write_text("v2", encoding="utf-8")
+
+    ptr = tmp_path / "current.json"
+    _write_atomic(ptr, json.dumps({"revision": "snap_01", "work_dir": str(rel1), "db_path": str(db1)}))
+
+    # 验证缺失/空快照目录校验
+    bad_ptr = tmp_path / "bad_current.json"
+    _write_atomic(bad_ptr, json.dumps({"revision": "bad", "work_dir": str(tmp_path / "nonexistent")}))
+    bad_wcfg = config.WorldConfig(
+        world_id="bad",
+        title="Bad",
+        universe_id="u",
+        work_id="w",
+        enabled=True,
+        command=sys.executable,
+        args=("-B", str(world_script), "--work", "{snapshot_dir}"),
+        env={},
+        cwd=None,
+        tier_store="memory",
+        description="",
+        snapshot_pointer=str(bad_ptr),
+    )
+    with pytest.raises(HubError) as ei:
+        config.resolve_world_launch_spec(bad_wcfg)
+    assert ei.value.error_code == "SNAPSHOT_DIR_MISSING"
+
+    cfg_path = tmp_path / "hub.json"
+    st_dir = tmp_path / "state"
+    cfg = config.parse_hub_config_dict(
+        {
+            "schema_version": 1,
+            "hub_id": "test-hub",
+            "worlds": {
+                "w1": {
+                    "title": "World 1",
+                    "command": sys.executable,
+                    "args": ["-B", str(world_script), "--work", "{snapshot_dir}"],
+                    "snapshot_pointer": str(ptr),
+                    "env": {"FIX_CODE": str(code), "FIX_REV": "commit_aaa"},
+                    "tier_store": "memory",
+                }
+            },
+        }
+    )
+    config.write_hub_config_atomic(cfg_path, cfg)
+    state.apply_approved_config(config.state_db_path(st_dir), cfg)
+
+    async def _run() -> None:
+        mgr = lifecycle.HubManager(config_path=cfg_path, state_dir=st_dir)
+        try:
+            snap1 = await mgr.describe_world("w1")
+            assert snap1.data_revision == "commit_aaa"
+            assert snap1.snapshot_pointer_revision == "snap_01"
+            assert snap1.snapshot_dir == str(rel1.resolve())
+            gen1_id = snap1.generation
+
+            # 1) 指针未变时 mode="changed" 严禁因 "snap_01" != "commit_aaa" 触发无谓重启
+            r_noop = await mgr.reload_worlds(world="w1", mode="changed", source="cli")
+            assert r_noop["unchanged"] == ["w1"]
+            assert r_noop["restarted"] == []
+            assert (await mgr.describe_world("w1")).generation == gen1_id
+
+            # 2) 指针推进至 snap_02（即便下游 build_commit 仍为 commit_aaa，如仅旁路库重建）必须触发蓝绿切换
+            _write_atomic(ptr, json.dumps({"revision": "snap_02", "work_dir": str(rel2), "db_path": str(db2)}))
+            r_upd = await mgr.reload_worlds(world="w1", mode="changed", source="cli")
+            assert r_upd["restarted"] == ["w1"]
+            snap2 = await mgr.describe_world("w1")
+            assert snap2.generation > gen1_id
+            assert snap2.snapshot_pointer_revision == "snap_02"
+            assert snap2.snapshot_dir == str(rel2.resolve())
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())

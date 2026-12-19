@@ -13,7 +13,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult, GetPromptResult
 
-from .config import WorldConfig, build_child_env, resolve_world_launch_args
+from .config import WorldConfig, build_child_env, resolve_world_launch_spec
 from .contracts import (
     WorldContractSnapshot,
     build_contract_snapshot,
@@ -136,7 +136,7 @@ class WorldGeneration:
         self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
         errlog = self.stderr_path.open("w+", encoding="utf-8", errors="replace")
         try:
-            resolved_args, snap_ptr_rev = resolve_world_launch_args(self.world_cfg)
+            resolved_args, snap_ptr_rev, snap_dir = resolve_world_launch_spec(self.world_cfg)
             child_env = build_child_env(
                 self.hub_id,
                 self.world_cfg,
@@ -186,6 +186,7 @@ class WorldGeneration:
                         raw_prompts=raw_prompts,
                         experimental_capabilities=caps_dump.get("experimental"),
                         snapshot_pointer_revision=snap_ptr_rev,
+                        snapshot_dir=snap_dir,
                     )
                     # persistent 模式必须实证验证下游具备 SQLite 门禁能力，否则禁止进入 READY
                     try:
