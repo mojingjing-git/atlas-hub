@@ -119,7 +119,8 @@ def test_h01_h05_h07_to_h15_h33_h34_h35_h44_all_32_tools_direct_vs_hub_parity(tm
                     env_direct = {k: v for k, v in os.environ.items() if not k.startswith("ATLAS_TIER_")}
                     env_direct.update(wcfg.env)
                     env_direct["PYTHONDONTWRITEBYTECODE"] = "1"
-                    direct_params = StdioServerParameters(command=wcfg.command, args=list(wcfg.args), env=env_direct)
+                    direct_args, _ = config.resolve_world_launch_args(wcfg)
+                    direct_params = StdioServerParameters(command=wcfg.command, args=direct_args, env=env_direct)
 
                     # 2) Hub 握手 + 核验 verified_sqlite（H35）+ summary <= 8 KiB
                     desc = (await hub.call_tool("atlas_describe_world", {"world": wid})).structured_content

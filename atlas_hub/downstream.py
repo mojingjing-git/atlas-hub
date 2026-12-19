@@ -64,6 +64,7 @@ class WorldGeneration:
         default_call_timeout_sec: float,
         long_call_timeout_sec: float,
         drain_timeout_sec: float,
+        stderr_max_bytes: int = 1_048_576,
         on_unhealthy: Callable[[WorldGeneration], None] | None = None,
     ) -> None:
         self.generation = generation
@@ -77,6 +78,7 @@ class WorldGeneration:
         self._default_call_timeout_sec = default_call_timeout_sec
         self._long_call_timeout_sec = long_call_timeout_sec
         self._drain_timeout_sec = drain_timeout_sec
+        self._stderr_max_bytes = max(4096, int(stderr_max_bytes))
         self._on_unhealthy = on_unhealthy
 
         self.stderr_path = log_dir / f"{world_cfg.world_id}_gen{generation}.stderr.log"
@@ -131,6 +133,38 @@ class WorldGeneration:
                         retry_safe=True,
                     )
                 )
+
+    def _finalize_stderr_log(self) -> None:
+        """正常退出时清理临时日志；失败或崩溃退出时按 stderr_max_bytes 截断并保留最近 5 份诊断现场。"""
+        if not self.stderr_path.exists():
+            return
+        if not self.failed:
+            try:
+                self.stderr_path.unlink()
+            except OSError:
+                pass
+            return
+        try:
+            size = self.stderr_path.stat().st_size
+            if size == 0:
+                self.stderr_path.unlink(missing_ok=True)
+                return
+            if size > self._stderr_max_bytes:
+                with self.stderr_path.open("rb") as fh:
+                    fh.seek(size - self._stderr_max_bytes)
+                    tail = fh.read(self._stderr_max_bytes)
+                self.stderr_path.write_bytes(tail)
+            # 按世界保留最近 5 份失败日志，避免长期积累占盘
+            pattern = f"{self.world_cfg.world_id}_gen*.stderr.log"
+            siblings = sorted(
+                self.stderr_path.parent.glob(pattern),
+                key=lambda p: (p.stat().st_mtime_ns, p.name),
+                reverse=True,
+            )
+            for stale in siblings[5:]:
+                stale.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     async def _owner_loop(self) -> None:
         self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
@@ -291,11 +325,7 @@ class WorldGeneration:
             try:
                 errlog.close()
             finally:
-                try:
-                    if self.stderr_path.exists():
-                        self.stderr_path.unlink()
-                except OSError:
-                    pass
+                self._finalize_stderr_log()
 
     async def wait_ready(self) -> WorldContractSnapshot:
         try:
@@ -369,9 +399,11 @@ class WorldGeneration:
             self.inflight -= 1
 
     async def drain_and_close(self, timeout_sec: float | None = None) -> None:
-        """停止接收新请求，等待已进入的在途请求排空后优雅关闭进程，超时则受控取消 owner task。"""
+        """停止接收新请求，立即退回未派发排队任务，等待在途调用排空后优雅关闭进程。"""
         self._accepting = False
         self.draining = True
+        # 立即弹出队列中尚未派发给子进程的任务（REJECTED_BEFORE_DISPATCH），交由 Hub 透明重路由至新代
+        self._fail_queued_waiters()
         limit = self._drain_timeout_sec if timeout_sec is None else timeout_sec
         deadline = time.monotonic() + limit
         while self.inflight > 0 and not self.closed and time.monotonic() < deadline:
@@ -390,6 +422,6 @@ class WorldGeneration:
         except BaseException:
             self._task.cancel()
             try:
-                await self._task
+                await asyncio.wait_for(self._task, timeout=2.0)
             except BaseException:
                 pass

@@ -138,6 +138,10 @@ def apply_approved_config(
                 for r in conn.execute("SELECT scope, epoch FROM reload_epochs").fetchall()
             }
             conn.execute("COMMIT")
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
             return (
                 ApprovedRegistryState(
                     revision=new_rev,
@@ -207,6 +211,10 @@ def bump_reload_epoch(db_path: Path, scope: str = GLOBAL_EPOCH_SCOPE) -> int:
                 (scope, new_ep, now_ms),
             )
             conn.execute("COMMIT")
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
             return new_ep
         except BaseException:
             if conn.in_transaction:

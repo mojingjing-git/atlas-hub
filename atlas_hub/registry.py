@@ -16,10 +16,20 @@ class RegistryDiff:
     disabled: tuple[str, ...]
     enabled: tuple[str, ...]
     unchanged: tuple[str, ...]
+    defaults_changed: bool = False
+    hub_id_changed: bool = False
 
     @property
     def has_changes(self) -> bool:
-        return bool(self.added or self.removed or self.changed or self.disabled or self.enabled)
+        return bool(
+            self.added
+            or self.removed
+            or self.changed
+            or self.disabled
+            or self.enabled
+            or self.defaults_changed
+            or self.hub_id_changed
+        )
 
 
 def diff_configs(old: HubConfig, new: HubConfig) -> RegistryDiff:
@@ -51,6 +61,8 @@ def diff_configs(old: HubConfig, new: HubConfig) -> RegistryDiff:
         disabled=tuple(disabled),
         enabled=tuple(enabled),
         unchanged=tuple(unchanged),
+        defaults_changed=(old.defaults != new.defaults),
+        hub_id_changed=(old.hub_id != new.hub_id),
     )
 
 
@@ -99,8 +111,10 @@ def inspect_draft_file(config_path: Path, approved: HubConfig | None) -> DraftCh
 
     diff = diff_configs(approved, draft)
     touched = sorted(set(diff.added) | set(diff.removed) | set(diff.changed) | set(diff.enabled) | set(diff.disabled))
-    if not touched and draft.hub_id != approved.hub_id:
+    if not touched and diff.hub_id_changed:
         touched = ["__hub_id__"]
+    elif not touched and diff.defaults_changed:
+        touched = ["__defaults__"]
     return DraftCheckResult(
         file_exists=True,
         parse_error=None,

@@ -140,16 +140,23 @@ class WorldConfig:
         return out
 
     def runtime_fingerprint(self) -> str:
-        """仅针对运行时启动与预算边界字段计算稳定指纹（用于判断配置变更与审批边界）。"""
+        """针对运行时启动、契约身份、超时与预算边界字段计算稳定指纹（用于判断配置变更与审批边界）。"""
         canonical = json.dumps(
             {
                 "enabled": self.enabled,
+                "universe_id": self.universe_id,
+                "work_id": self.work_id,
                 "command": self.command,
                 "args": list(self.args),
                 "env": dict(sorted(self.env.items())),
                 "cwd": self.cwd,
                 "tier_store": self.tier_store,
                 "snapshot_pointer": self.snapshot_pointer,
+                "idle_ttl_sec": self.idle_ttl_sec,
+                "startup_timeout_sec": self.startup_timeout_sec,
+                "call_timeout_sec": self.call_timeout_sec,
+                "long_call_timeout_sec": self.long_call_timeout_sec,
+                "long_call_tools": list(self.long_call_tools),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -385,9 +392,9 @@ def resolve_world_launch_spec(world: WorldConfig) -> tuple[list[str], str | None
     if needs_db and not snap_db:
         raise HubError("SNAPSHOT_POINTER_INVALID", "快照指针缺少 db_path", world=world.world_id)
     if snap_dir and not Path(snap_dir).is_dir():
-        raise HubError("SNAPSHOT_DIR_MISSING", f"快照目录不存在: {snap_dir}", world=world.world_id)
+        raise HubError("SNAPSHOT_DIR_MISSING", "快照指针指向的快照目录不存在", world=world.world_id)
     if needs_db and snap_db and not Path(snap_db).is_file():
-        raise HubError("SNAPSHOT_DIR_MISSING", f"快照数据库不存在: {snap_db}", world=world.world_id)
+        raise HubError("SNAPSHOT_DIR_MISSING", "快照指针指向的快照数据库文件不存在", world=world.world_id)
 
     resolved_dir = str(Path(snap_dir).resolve()) if snap_dir else None
     resolved_db = str(Path(snap_db).resolve()) if snap_db else ""

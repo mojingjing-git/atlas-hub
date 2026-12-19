@@ -82,6 +82,20 @@ def import_from_magpie(
             if isinstance(k, str) and isinstance(v, str) and not k.upper().startswith("ATLAS_TIER_")
         }
         raw_args = [str(a) for a in (entry.get("args") or [])]
+        snap_ptr: str | None = None
+        for idx, arg in enumerate(raw_args):
+            if arg in ("--work", "--work-dir") and idx + 1 < len(raw_args):
+                work_val = raw_args[idx + 1]
+                if work_val not in ("{snapshot_dir}", "{snapshot_db}"):
+                    wpath = Path(work_val).expanduser()
+                    cand_ptr = (wpath.parent / "current.json") if wpath.name.lower() == "default" else (wpath / "current.json")
+                    if cand_ptr.is_file():
+                        snap_ptr = str(cand_ptr.resolve())
+                        raw_args[idx + 1] = "{snapshot_dir}"
+                        for wk in list(clean_env.keys()):
+                            if wk.upper().endswith("_ATLAS_WORK"):
+                                clean_env.pop(wk, None)
+                break
         worlds[wid] = WorldConfig(
             world_id=wid,
             title=hint.get("title") or name,
@@ -92,6 +106,7 @@ def import_from_magpie(
             args=tuple(raw_args),
             env=clean_env,
             tier_store="persistent",
+            snapshot_pointer=snap_ptr,
             description=hint.get("description") or f"Imported from Magpie entry {name}",
         )
 

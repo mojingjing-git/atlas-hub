@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mojingjing-atlas-hub"
-version = "0.1.2"
+version = "0.1.3"
 description = "Subprocess-isolated dynamic MCP hub with stable 4-tool facade, contract handshake, and generational hot-reload for Atlas worlds"
 readme = "README.md"
 license = "MIT"
@@ -15,8 +15,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "mojingjing-atlas-core>=0.1.2,<0.2.0",
-    "mcp>=1.0",
+    "mojingjing-atlas-core>=0.1.3,<0.2.0",
+    "mcp>=1.0,<3.0",
 ]
 
 [project.optional-dependencies]

@@ -172,12 +172,17 @@ HUB_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 _ALLOWED_TOOL_NAMES = frozenset(str(d["name"]) for d in HUB_TOOL_DEFINITIONS)
 
 
-def _json_call_result(payload: dict[str, Any], *, is_error: bool = False) -> CallToolResult:
+def _json_call_result(payload: dict[str, Any], *, is_error: bool | None = None) -> CallToolResult:
     raw = codec.json_text(payload)
+    if is_error is None:
+        err = payload.get("error")
+        effective_err = bool(err.strip()) if isinstance(err, str) else (err is not None and err is not False)
+    else:
+        effective_err = bool(is_error)
     return CallToolResult(
         content=[TextContent(type="text", text=raw)],
         structuredContent=payload,
-        isError=is_error,
+        isError=effective_err,
     )
 
 
@@ -331,10 +336,19 @@ async def dispatch_hub_tool(
                     make_hub_error_payload("INVALID_ARGUMENT", "arguments 必须是 JSON 对象", world=world_id, retryable=True)
                 )
             exp_rev = args.get("expected_data_revision")
-            if exp_rev is not None and not isinstance(exp_rev, str):
-                return _json_call_result(
-                    make_hub_error_payload("INVALID_ARGUMENT", "expected_data_revision 必须是字符串", world=world_id, retryable=True)
-                )
+            if exp_rev is not None:
+                if not isinstance(exp_rev, str) or not exp_rev.strip():
+                    return _json_call_result(
+                        make_hub_error_payload(
+                            "INVALID_ARGUMENT",
+                            "expected_data_revision 必须是非空字符串（如需跳过版本锁请省略该字段）",
+                            world=world_id,
+                            retryable=True,
+                        )
+                    )
+                clean_exp_rev: str | None = exp_rev.strip()
+            else:
+                clean_exp_rev = None
             raw_cid = args.get("contract_id")
             cid = raw_cid.strip() if isinstance(raw_cid, str) else None
             res, snap = await manager.call_world_tool(
@@ -342,7 +356,7 @@ async def dispatch_hub_tool(
                 contract_id=cid,
                 tool=tool_name.strip(),
                 arguments=dict(raw_tool_args),
-                expected_data_revision=exp_rev.strip() if isinstance(exp_rev, str) and exp_rev.strip() else None,
+                expected_data_revision=clean_exp_rev,
             )
             return _passthrough_downstream_result(
                 res,

@@ -107,6 +107,7 @@ def _cmd_reload(args: argparse.Namespace) -> int:
             {
                 "status": "reloaded",
                 "scope": scope,
+                "mode": getattr(args, "mode", "restart"),
                 "epoch": new_ep,
                 "approved_registry_revision": approved.revision,
             },
@@ -324,6 +325,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     pr = sub.add_parser("reload", parents=[common], help="递增跨实例 reload_epochs 触发所有活跃 Hub 重载")
     pr.add_argument("--world", default=None, help="可选仅重载指定世界")
+    pr.add_argument(
+        "--mode",
+        choices=["restart", "changed"],
+        default="restart",
+        help="可选重载语义标记（restart 或 changed，默认 restart）",
+    )
     pr.set_defaults(func=_cmd_reload)
 
     padd = sub.add_parser("add", parents=[common], help="向 hub.json 登记一个 Atlas 世界并默认批准发布")

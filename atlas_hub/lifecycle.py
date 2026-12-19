@@ -199,7 +199,13 @@ class HubManager:
             self._approved_revision = latest.revision
             self._approved_hash = latest.config_hash
             self._draft_cache_key = None
-            self._cold_start_sem = asyncio.Semaphore(self._approved.defaults.max_parallel_cold_starts)
+            if (
+                latest.config.defaults.max_parallel_cold_starts
+                != old_cfg.defaults.max_parallel_cold_starts
+            ):
+                self._cold_start_sem = asyncio.Semaphore(
+                    self._approved.defaults.max_parallel_cold_starts
+                )
 
             for wid in self._approved.worlds:
                 if wid not in self._slots:
@@ -269,6 +275,7 @@ class HubManager:
                 default_call_timeout_sec=float(world_cfg.call_timeout_sec or defaults.call_timeout_sec),
                 long_call_timeout_sec=float(world_cfg.long_call_timeout_sec or defaults.long_call_timeout_sec),
                 drain_timeout_sec=float(defaults.drain_timeout_sec),
+                stderr_max_bytes=defaults.stderr_max_bytes,
                 on_unhealthy=self._on_gen_unhealthy,
             )
             slot = self._slots.get(world_cfg.world_id)
@@ -446,6 +453,24 @@ class HubManager:
             if slot.active is not None and slot.active.is_usable:
                 return slot.active
 
+        # 冷启动退避门禁：同一 target_token 连续启动失败时在退避窗口内快速拒绝，防止风暴重拉子进程
+        if slot.startup_task is None or slot.startup_task.done():
+            now = time.monotonic()
+            if (
+                slot.fail_streak > 0
+                and slot.last_failed_token == target_token
+                and now < slot.next_retry_at
+            ):
+                rem = max(0.1, round(slot.next_retry_at - now, 2))
+                raise HubError(
+                    "STARTUP_BACKOFF",
+                    f"世界 {world_id} 冷启动处于失败退避窗口，请在约 {rem}s 后重试（或更新配置/执行 reload）",
+                    world=world_id,
+                    retryable=True,
+                    retry_safe=True,
+                    extra={"retry_after_sec": rem, "last_error": slot.last_error},
+                )
+
         # 冷启动单飞：32 并发请求只产生 1 个启动任务，且单个等待者取消不会打断共享启动（H25 / H49）
         if slot.startup_task is None or slot.startup_task.done():
             async def _cold_start() -> WorldGeneration:
@@ -600,27 +625,44 @@ class HubManager:
                 )
 
             if expected_data_revision is not None:
-                actual_rev = snap.data_revision or "unknown"
-                if expected_data_revision != actual_rev:
+                actual_rev = snap.data_revision
+                if actual_rev is None or expected_data_revision != actual_rev:
                     raise HubError(
                         "WORLD_DATA_REVISION_CHANGED",
-                        f"世界 {world_id} 已加载语料版本发生变化（期望 {expected_data_revision}，实际 {actual_rev}）。",
+                        f"世界 {world_id} 已加载语料版本不匹配（期望 {expected_data_revision}，实际 {actual_rev or 'null'}）。",
                         world=world_id,
                         retryable=False,
-                        extra={"expected_data_revision": expected_data_revision, "actual_data_revision": actual_rev},
+                        extra={
+                            "expected_data_revision": expected_data_revision,
+                            "actual_data_revision": actual_rev,
+                        },
                     )
 
-            if snap.get_tool(tool) is None:
-                raise HubError(
-                    "UNKNOWN_TOOL",
-                    f"世界 {world_id} 未声明工具 {tool!r}",
-                    world=world_id,
-                    retryable=False,
-                    extra={"allowed_tools": list(snap.tool_names())},
-                )
+            effective_tool = tool
+            if snap.get_tool(effective_tool) is None:
+                # Hub 外层短期工具名兼容转换（仅当原名未声明且对应标准/旧名唯一存在时生效）
+                _tool_compat_map = {
+                    "get_character_dossier": "get_entity_dossier",
+                    "get_character_coverage": "get_entity_coverage",
+                    "get_character_assets": "get_entity_assets",
+                    "get_entity_dossier": "get_character_dossier",
+                    "get_entity_coverage": "get_character_coverage",
+                    "get_entity_assets": "get_character_assets",
+                }
+                mapped = _tool_compat_map.get(effective_tool)
+                if mapped and snap.get_tool(mapped) is not None:
+                    effective_tool = mapped
+                else:
+                    raise HubError(
+                        "UNKNOWN_TOOL",
+                        f"世界 {world_id} 未声明工具 {tool!r}",
+                        world=world_id,
+                        retryable=False,
+                        extra={"allowed_tools": list(snap.tool_names())},
+                    )
 
             try:
-                result = await gen.call_tool(tool, arguments)
+                result = await gen.call_tool(effective_tool, arguments)
                 return result, snap
             except HubError as exc:
                 # 仅在确定未派发至下游（REJECTED_BEFORE_DISPATCH）时安全重路由一次
