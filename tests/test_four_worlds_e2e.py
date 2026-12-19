@@ -82,6 +82,9 @@ def test_h01_h05_h07_to_h15_h33_h34_h35_h44_all_32_tools_direct_vs_hub_parity(tm
             ("search", {"query": "维尔汀", "limit": 2, "compact": True}),
             ("list_chunks", {"limit": 2}),
             ("list_filter_values", {}),
+            ("get_character_dossier", {"character": "维尔汀", "max_bytes": 4096}),
+            ("get_character_coverage", {"character": "维尔汀", "reviewed_chunk_ids": [], "max_bytes": 4096}),
+            ("get_relationship", {"entity_a": "维尔汀", "entity_b": "十四行诗", "limit": 2, "max_bytes": 4096}),
             ("get_character_assets", {"name": "维尔汀", "kinds": ["portrait"], "limit_per_kind": 2}),
             ("get_release_timeline", {"date_from": "2023-05-01", "date_to": "2023-12-31", "limit": 3}),
         ],
@@ -167,7 +170,7 @@ def test_h01_h05_h07_to_h15_h33_h34_h35_h44_all_32_tools_direct_vs_hub_parity(tm
 
                             for idx, (tname, base_args) in enumerate(plan):
                                 key = f"par{idx}-{wid}-a1b2c3d4"
-                                exempt = (wid in ("r1999", "lobcorp") and tname == "list_filter_values")
+                                exempt = tname == "list_filter_values"
                                 call_args = dict(base_args) if exempt else {**base_args, "tier": "deep", "budget_key": key}
 
                                 d_res = await direct.call_tool(tname, call_args)
@@ -217,7 +220,7 @@ def test_h01_h05_h07_to_h15_h33_h34_h35_h44_all_32_tools_direct_vs_hub_parity(tm
                             )
                             assert len(h_tight.content[0].text.encode("utf-8")) <= 512
 
-        assert verified_tools_total == 32
+        assert verified_tools_total == 35
 
     asyncio.run(_run())
 

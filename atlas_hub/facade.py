@@ -10,7 +10,12 @@ from atlas_core import codec
 from atlas_core import contracts as core_contracts
 from mcp.types import CallToolResult, TextContent
 
-from .contracts import build_describe_schema, build_describe_summary
+from .contracts import (
+    DEFAULT_DESCRIBE_SCHEMA_MAX_BYTES,
+    DEFAULT_DESCRIBE_SUMMARY_MAX_BYTES,
+    build_describe_schema,
+    build_describe_summary,
+)
 from .errors import HubError, make_hub_error_payload, sanitize_hub_exception
 from .lifecycle import HubManager
 
@@ -83,7 +88,10 @@ HUB_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "integer",
                     "minimum": 512,
                     "maximum": 1000000,
-                    "description": "可选 UTF-8 字节预算上限（summary 默认 8192，schema 默认 16384）",
+                    "description": (
+                        f"可选 UTF-8 字节预算上限（summary 默认 {DEFAULT_DESCRIBE_SUMMARY_MAX_BYTES}，"
+                        f"schema 默认 {DEFAULT_DESCRIBE_SCHEMA_MAX_BYTES}）"
+                    ),
                 },
             },
             "required": ["world"],
@@ -281,7 +289,11 @@ async def dispatch_hub_tool(
                 return _json_call_result(
                     make_hub_error_payload("INVALID_ARGUMENT", "detail 必须是 'summary' 或 'schema'", world=world_id, retryable=True)
                 )
-            default_mb = 8192 if detail == "summary" else 16384
+            default_mb = (
+                DEFAULT_DESCRIBE_SUMMARY_MAX_BYTES
+                if detail == "summary"
+                else DEFAULT_DESCRIBE_SCHEMA_MAX_BYTES
+            )
             mb, mb_err = _parse_optional_max_bytes(args.get("max_bytes"), default=default_mb)
             if mb_err is not None:
                 return _json_call_result(mb_err)

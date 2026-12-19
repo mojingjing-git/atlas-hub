@@ -682,8 +682,8 @@ def test_compact_typed_summary_and_hub_error_recovery_instructions() -> None:
 
 
 @pytest.mark.skipif(not MAGPIE_LIBRARY.is_file(), reason="需要本机 Magpie 注册表与四座真实世界")
-def test_real_four_worlds_typed_summary_fits_within_8kib(tmp_path: Path) -> None:
-    """验证四座真实世界升级紧凑参数类型签名后，atlas_describe_world 默认 summary 均 <= 8 KiB 且携带参数类型。"""
+def test_real_four_worlds_typed_summary_fits_within_default_12kib(tmp_path: Path) -> None:
+    """验证四座真实世界升级紧凑参数类型签名后，atlas_describe_world 默认 summary 均 <= 12 KiB 且携带参数类型与完整摘要。"""
     imported = discovery.import_from_magpie(MAGPIE_LIBRARY, hub_id="sum-check")
     cfg_path = tmp_path / "hub.json"
     st_dir = tmp_path / "state"
@@ -699,8 +699,12 @@ def test_real_four_worlds_typed_summary_fits_within_8kib(tmp_path: Path) -> None
                 sc = res.structured_content
                 assert sc is not None and sc.get("contract_id")
                 assert sc["tier_continuity"] == "verified_sqlite"
-                assert len(res.content[0].text.encode("utf-8")) <= 8192
+                assert len(res.content[0].text.encode("utf-8")) <= contracts.DEFAULT_DESCRIBE_SUMMARY_MAX_BYTES
                 assert any(isinstance(t.get("params"), dict) for t in sc["tools"])
+                # 显式传入紧预算 8192 B 时仍可分级降级装下
+                res_8k = await facade.dispatch_hub_tool(mgr, "atlas_describe_world", {"world": wid, "max_bytes": 8192})
+                assert len(res_8k.content[0].text.encode("utf-8")) <= 8192
+                assert (res_8k.structured_content or {}).get("contract_id") == sc["contract_id"]
         finally:
             await mgr.shutdown()
 

@@ -15,7 +15,7 @@ from atlas_core import tier_store as core_tier_store
 from .config import WorldConfig
 from .errors import HubError
 
-DEFAULT_DESCRIBE_SUMMARY_MAX_BYTES = 8192
+DEFAULT_DESCRIBE_SUMMARY_MAX_BYTES = 12288
 DEFAULT_DESCRIBE_SCHEMA_MAX_BYTES = 16384
 
 

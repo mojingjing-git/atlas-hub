@@ -71,7 +71,7 @@ class HubDefaults:
     call_timeout_sec: int = 30
     long_call_timeout_sec: int = 120
     drain_timeout_sec: int = 30
-    max_resident_worlds: int = 2
+    max_resident_worlds: int = 4
     max_parallel_cold_starts: int = 2
     max_world_queue: int = 8
     stderr_max_bytes: int = 1_048_576
@@ -237,7 +237,7 @@ def parse_hub_config_dict(raw: Any) -> HubConfig:
         call_timeout_sec=_check_int(raw_def.get("call_timeout_sec"), field="defaults.call_timeout_sec", minimum=1, maximum=600, default=30),
         long_call_timeout_sec=_check_int(raw_def.get("long_call_timeout_sec"), field="defaults.long_call_timeout_sec", minimum=1, maximum=600, default=120),
         drain_timeout_sec=_check_int(raw_def.get("drain_timeout_sec"), field="defaults.drain_timeout_sec", minimum=1, maximum=300, default=30),
-        max_resident_worlds=_check_int(raw_def.get("max_resident_worlds"), field="defaults.max_resident_worlds", minimum=1, maximum=32, default=2),
+        max_resident_worlds=_check_int(raw_def.get("max_resident_worlds"), field="defaults.max_resident_worlds", minimum=1, maximum=32, default=4),
         max_parallel_cold_starts=_check_int(raw_def.get("max_parallel_cold_starts"), field="defaults.max_parallel_cold_starts", minimum=1, maximum=8, default=2),
         max_world_queue=_check_int(raw_def.get("max_world_queue"), field="defaults.max_world_queue", minimum=1, maximum=64, default=8),
         stderr_max_bytes=_check_int(raw_def.get("stderr_max_bytes"), field="defaults.stderr_max_bytes", minimum=4096, maximum=16_777_216, default=1_048_576),
